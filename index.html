@@ -85,7 +85,7 @@
 <body>
 <header>
   <h1>Mustang <span>Lights</span></h1>
-  <div class="pill" style="opacity:.7">v1.8</div>
+  <div class="pill" style="opacity:.7">v1.9</div>
   <div id="connPill" class="pill">0 connected</div>
 </header>
 
@@ -307,6 +307,7 @@ class Light {
     this.lastRgb = null;
     this.manualDisconnect = false;
     this.failCount = 0;
+    this.writeMode = "confirmed"; // light replies to each command; falls back to "fast" if rejected
     device.addEventListener("gattserverdisconnected", () => this.onDisconnect());
   }
   get label() { return names[this.key] || this.key; }
@@ -377,7 +378,9 @@ class Light {
     const c = this.char;
     if (!c) return Promise.reject(new Error("not connected"));
     return gattExclusive(() => {
-      const p = c.writeValueWithoutResponse ? c.writeValueWithoutResponse(data) : c.writeValue(data);
+      const confirmed = this.writeMode === "confirmed" && c.writeValueWithResponse;
+      const p = confirmed ? c.writeValueWithResponse(data)
+              : (c.writeValueWithoutResponse ? c.writeValueWithoutResponse(data) : c.writeValue(data));
       return withTimeout(p, 1500, "Write");
     });
   }
@@ -395,9 +398,18 @@ class Light {
         if (this.queue.length) b = this.queue.shift();
         else { b = this.frame; this.frame = null; }
         const data = new Uint8Array(b);
-        if (!animating) log(`${this.label} → ${hex(data)}`);
+        if (!animating) log(`${this.label} → ${hex(data)} (${this.writeMode})`);
         try {
-          await this.write(data);
+          try {
+            await this.write(data);
+          } catch (e) {
+            // the light refused this sending method right away (not a stall): switch for good and retry
+            if (this.writeMode === "confirmed" && !/timed out|in progress/i.test(e.message)) {
+              log(`${this.label}: confirmed sending refused (${e.name} ${e.message}), switching to fast`);
+              this.writeMode = "fast";
+              await this.write(data);
+            } else throw e;
+          }
           if (this.failCount) log(`${this.label}: sending works again`);
           this.failCount = 0;
         } catch (e) {
@@ -555,13 +567,13 @@ function applyMode(mode, speedVal) {
 
 function applyOff() {
   stopPattern();
-  sendAll(Cmd.off());
+  sendAll(Cmd.color(0, 0, 0));   // "off" as black: avoids the 3-byte power command
   setCurrent({ ...current, off: true });
 }
 function applyOn() {
   if (current.kind === "pattern" && PATTERNS[current.pattern]) { startPattern(current.pattern); return; }
   if (current.kind === "mode") { applyMode(current.mode, current.speed); return; }
-  sendAll(Cmd.on());
+  if (!targets().length) return toastNoLights();
   if (current.kind === "color") sendColorAll(current.rgb);
   setCurrent({ ...current, off: false });
 }
@@ -734,7 +746,7 @@ function onLightConnected(light, isReconnect = false) {
     if (p) { log(`Auto: ${ph} → ${p.name}`); applyLook(p.look); }
   } else if (isReconnect && !animating && current) {
     // bring a reconnected light back to the current look
-    if (current.off) light.send(Cmd.off());
+    if (current.off) light.send(Cmd.color(0, 0, 0));
     else if (current.kind === "color") light.send(Cmd.color(...scale(current.rgb, brightness / 100)));
     else if (current.kind === "mode") light.send(Cmd.mode(current.mode, modeSpeedByte(current.speed), brightness));
   }
@@ -939,7 +951,7 @@ renderAuto();
 render();
 renderSelections();
 if (!navigator.bluetooth) { $("unsupported").classList.remove("hidden"); log("navigator.bluetooth not available."); }
-else log("v1.8 ready. Close HappyLighting, then tap “Connect a light”.");
+else log("v1.9 ready. Close HappyLighting, then tap “Connect a light”.");
 </script>
 </body>
 </html>

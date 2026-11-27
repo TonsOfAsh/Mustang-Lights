@@ -85,7 +85,7 @@
 <body>
 <header>
   <h1>Mustang <span>Lights</span></h1>
-  <div class="pill" style="opacity:.7">v1.9</div>
+  <div class="pill" style="opacity:.7">v2.0</div>
   <div id="connPill" class="pill">0 connected</div>
 </header>
 
@@ -264,8 +264,13 @@ const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) =>
   setTimeout(() => rej(new Error(`${what} timed out after ${ms / 1000}s`)), ms))]);
 /* Android handles one Bluetooth operation at a time: run every operation, for every light, through one queue. */
 let gattChain = Promise.resolve();
-function gattExclusive(fn) {
-  const run = gattChain.then(fn, fn);
+let lastGattOwner = null;
+function gattExclusive(fn, owner = null) {
+  const run = gattChain.then(async () => {
+    if (owner && lastGattOwner && owner !== lastGattOwner) await sleep(70); // let the radio settle between lights
+    lastGattOwner = owner || lastGattOwner;
+    return fn();
+  });
   gattChain = run.catch(() => {}).then(() => sleep(20));
   return run;
 }
@@ -307,7 +312,7 @@ class Light {
     this.lastRgb = null;
     this.manualDisconnect = false;
     this.failCount = 0;
-    this.writeMode = "confirmed"; // light replies to each command; falls back to "fast" if rejected
+    this.writeMode = "fast"; // Dream controllers refuse confirmed writes
     device.addEventListener("gattserverdisconnected", () => this.onDisconnect());
   }
   get label() { return names[this.key] || this.key; }
@@ -369,7 +374,7 @@ class Light {
     for (let i = 0; i < 3 && !this.connected && lights.includes(this); i++) {
       await new Promise(r => setTimeout(r, (this.pendingResend ? 500 : 1500) * (i + 1)));
       if (this.connected || !lights.includes(this)) return;
-      try { await this.connect(); onLightConnected(this, true); this.pendingResend = false; return; }
+      try { await this.connect(); onLightConnected(this, true); this.pendingResend = false; setTimeout(() => { if (this.connected) this.failCount = 0; }, 5000); return; }
       catch (e) { log(`${this.label}: reconnect failed (${e.message})`); }
     }
   }
@@ -381,8 +386,8 @@ class Light {
       const confirmed = this.writeMode === "confirmed" && c.writeValueWithResponse;
       const p = confirmed ? c.writeValueWithResponse(data)
               : (c.writeValueWithoutResponse ? c.writeValueWithoutResponse(data) : c.writeValue(data));
-      return withTimeout(p, 1500, "Write");
-    });
+      return withTimeout(p, 1000, "Write");
+    }, this);
   }
 
   send(bytes) { this.queue.push(bytes); this.pump(); }
@@ -414,8 +419,8 @@ class Light {
           this.failCount = 0;
         } catch (e) {
           log(`${this.label}: write didn't confirm (${e.name || ""} ${e.message})`);
-          if (/timed out|in progress/i.test(e.message) && this.failCount++ < 3) {
-            log(`${this.label}: it's jammed, reconnecting and resending…`);
+          if (/timed out|in progress/i.test(e.message) && this.failCount++ < 5) {
+            log(`${this.label}: jammed, quick reconnect (the light keeps the current color)…`);
             this.pendingResend = true;
             try { this.device.gatt.disconnect(); } catch {}  // auto-reconnect kicks in
             return;
@@ -951,7 +956,7 @@ renderAuto();
 render();
 renderSelections();
 if (!navigator.bluetooth) { $("unsupported").classList.remove("hidden"); log("navigator.bluetooth not available."); }
-else log("v1.9 ready. Close HappyLighting, then tap “Connect a light”.");
+else log("v2.0 ready. Close HappyLighting, then tap “Connect a light”.");
 </script>
 </body>
 </html>

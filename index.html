@@ -85,7 +85,7 @@
 <body>
 <header>
   <h1>Mustang <span>Lights</span></h1>
-  <div class="pill" style="opacity:.7">v1.4</div>
+  <div class="pill" style="opacity:.7">v1.5</div>
   <div id="connPill" class="pill">0 connected</div>
 </header>
 
@@ -307,6 +307,8 @@ class Light {
     this.busy = false;
     this.lastRgb = null;
     this.manualDisconnect = false;
+    this.writeMode = "fast";   // switches to "confirmed" automatically if a write stalls
+    this.failCount = 0;
     device.addEventListener("gattserverdisconnected", () => this.onDisconnect());
   }
   get label() { return names[this.key] || this.key; }
@@ -370,6 +372,15 @@ class Light {
     }
   }
 
+  write(data) {
+    const c = this.char;
+    if (!c) return Promise.reject(new Error("not connected"));
+    const p = (this.writeMode === "fast" && c.writeValueWithoutResponse)
+      ? c.writeValueWithoutResponse(data)
+      : (c.writeValueWithResponse ? c.writeValueWithResponse(data) : c.writeValue(data));
+    return withTimeout(p, 2000, "Write");
+  }
+
   send(bytes) { this.queue.push(bytes); this.pump(); }
   sendFrame(bytes) { this.frame = bytes; this.pump(); }
   clearFrames() { this.frame = null; }
@@ -383,12 +394,30 @@ class Light {
         if (this.queue.length) b = this.queue.shift();
         else { b = this.frame; this.frame = null; }
         const data = new Uint8Array(b);
-        if (this.char.writeValueWithoutResponse) await this.char.writeValueWithoutResponse(data);
-        else await this.char.writeValue(data);
-        if (!animating) log(`${this.label} → ${hex(data)}`);
+        if (!animating) log(`${this.label} → ${hex(data)} (${this.writeMode})`);
+        try {
+          await this.write(data);
+          this.failCount = 0;
+        } catch (e) {
+          log(`${this.label}: ${this.writeMode} write failed (${e.name || ""} ${e.message})`);
+          // switch write method and retry this command once
+          this.writeMode = this.writeMode === "fast" ? "confirmed" : "fast";
+          log(`${this.label}: switching to ${this.writeMode} writes`);
+          await sleep(200);
+          try { await this.write(data); this.failCount = 0; if (!animating) log(`${this.label}: sent OK with ${this.writeMode}`); }
+          catch (e2) {
+            log(`${this.label}: retry failed too (${e2.name || ""} ${e2.message})`);
+            if (++this.failCount >= 2) {
+              log(`${this.label}: resetting its connection…`);
+              this.failCount = 0;
+              try { this.device.gatt.disconnect(); } catch {}  // auto-reconnect kicks in
+              return;
+            }
+          }
+        }
       }
     } catch (e) {
-      log(`${this.label}: write failed (${e.message})`);
+      log(`${this.label}: send error (${e.message})`);
     } finally {
       this.busy = false;
     }
@@ -916,7 +945,7 @@ renderAuto();
 render();
 renderSelections();
 if (!navigator.bluetooth) { $("unsupported").classList.remove("hidden"); log("navigator.bluetooth not available."); }
-else log("v1.4 ready. Close HappyLighting, then tap “Connect a light”.");
+else log("v1.5 ready. Close HappyLighting, then tap “Connect a light”.");
 </script>
 </body>
 </html>

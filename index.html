@@ -85,7 +85,7 @@
 <body>
 <header>
   <h1>Mustang <span>Lights</span></h1>
-  <div class="pill" style="opacity:.7">v1.7</div>
+  <div class="pill" style="opacity:.7">v1.8</div>
   <div id="connPill" class="pill">0 connected</div>
 </header>
 
@@ -345,6 +345,7 @@ class Light {
       } catch (e) { log(`${this.label}: no status channel (${e.message})`); }
       this.connected = true;
       this.lastRgb = null;
+
       log(`${this.label} connected`);
     } catch (e) {
       this.status = "Couldn't connect";
@@ -365,9 +366,9 @@ class Light {
 
   async autoReconnect() {
     for (let i = 0; i < 3 && !this.connected && lights.includes(this); i++) {
-      await new Promise(r => setTimeout(r, 1500 * (i + 1)));
+      await new Promise(r => setTimeout(r, (this.pendingResend ? 500 : 1500) * (i + 1)));
       if (this.connected || !lights.includes(this)) return;
-      try { await this.connect(); onLightConnected(this); return; }
+      try { await this.connect(); onLightConnected(this, true); this.pendingResend = false; return; }
       catch (e) { log(`${this.label}: reconnect failed (${e.message})`); }
     }
   }
@@ -401,9 +402,9 @@ class Light {
           this.failCount = 0;
         } catch (e) {
           log(`${this.label}: write didn't confirm (${e.name || ""} ${e.message})`);
-          if (++this.failCount >= 3) {
-            log(`${this.label}: 3 in a row, resetting its connection…`);
-            this.failCount = 0;
+          if (/timed out|in progress/i.test(e.message) && this.failCount++ < 3) {
+            log(`${this.label}: it's jammed, reconnecting and resending…`);
+            this.pendingResend = true;
             try { this.device.gatt.disconnect(); } catch {}  // auto-reconnect kicks in
             return;
           }
@@ -492,7 +493,6 @@ function startPattern(key) {
   if (!targets().length) { toastNoLights(); return; }
   const p = PATTERNS[key];
   animating = { key, start: performance.now() };
-  targets().forEach(l => l.send(Cmd.on()));
   animTimer = setInterval(() => {
     const t = (performance.now() - animating.start) / 1000;
     const tl = targets(), n = tl.length, s = patternSpeed();
@@ -540,7 +540,6 @@ function applyColor(rgb, asFrame = false) {
   stopPattern();
   if (!targets().length) { toastNoLights(); }
   pickedRgb = rgb.slice();
-  if (!asFrame) targets().forEach(l => l.send(Cmd.on()));
   sendColorAll(rgb, asFrame);
   setCurrent({ kind: "color", rgb: rgb.slice() });
   renderSelections();
@@ -549,7 +548,7 @@ function applyColor(rgb, asFrame = false) {
 function applyMode(mode, speedVal) {
   stopPattern();
   if (!targets().length) { toastNoLights(); return; }
-  targets().forEach(l => { l.send(Cmd.on()); l.send(Cmd.mode(mode, modeSpeedByte(speedVal), brightness)); });
+  targets().forEach(l => { l.send(Cmd.mode(mode, modeSpeedByte(speedVal), brightness)); });
   setCurrent({ kind: "mode", mode, speed: speedVal });
   renderSelections();
 }
@@ -728,13 +727,16 @@ function checkAuto(force) {
 }
 setInterval(() => checkAuto(false), 30000);
 
-function onLightConnected(light) {
+function onLightConnected(light, isReconnect = false) {
   if (auto.on) {
     const ph = currentPhase(); lastPhase = ph;
     const p = presets.find(x => x.id === (ph === "day" ? auto.dayPreset : auto.nightPreset));
     if (p) { log(`Auto: ${ph} → ${p.name}`); applyLook(p.look); }
-  } else if (animating) {
-    light.send(Cmd.on());
+  } else if (isReconnect && !animating && current) {
+    // bring a reconnected light back to the current look
+    if (current.off) light.send(Cmd.off());
+    else if (current.kind === "color") light.send(Cmd.color(...scale(current.rgb, brightness / 100)));
+    else if (current.kind === "mode") light.send(Cmd.mode(current.mode, modeSpeedByte(current.speed), brightness));
   }
 }
 
@@ -776,7 +778,6 @@ function flashLight(l) {
   if (!l.connected) return;
   const back = l.lastRgb;
   const seq = [[255, 255, 255], [0, 0, 0], [255, 255, 255], [0, 0, 0], [255, 255, 255]];
-  l.send(Cmd.on());
   seq.forEach((c, i) => setTimeout(() => l.send(Cmd.color(...c)), i * 250));
   setTimeout(() => {
     if (animating) { l.lastRgb = null; return; }
@@ -938,7 +939,7 @@ renderAuto();
 render();
 renderSelections();
 if (!navigator.bluetooth) { $("unsupported").classList.remove("hidden"); log("navigator.bluetooth not available."); }
-else log("v1.7 ready. Close HappyLighting, then tap “Connect a light”.");
+else log("v1.8 ready. Close HappyLighting, then tap “Connect a light”.");
 </script>
 </body>
 </html>

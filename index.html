@@ -85,7 +85,7 @@
 <body>
 <header>
   <h1>Mustang <span>Lights</span></h1>
-  <div class="pill" style="opacity:.7">v2.0</div>
+  <div class="pill" style="opacity:.7">v2.1</div>
   <div id="connPill" class="pill">0 connected</div>
 </header>
 
@@ -420,7 +420,7 @@ class Light {
         } catch (e) {
           log(`${this.label}: write didn't confirm (${e.name || ""} ${e.message})`);
           if (/timed out|in progress/i.test(e.message) && this.failCount++ < 5) {
-            log(`${this.label}: jammed, quick reconnect (the light keeps the current color)…`);
+            log(`${this.label}: jammed, quick reconnect to unblock it (the command already arrived)…`);
             this.pendingResend = true;
             try { this.device.gatt.disconnect(); } catch {}  // auto-reconnect kicks in
             return;
@@ -745,6 +745,9 @@ function checkAuto(force) {
 setInterval(() => checkAuto(false), 30000);
 
 function onLightConnected(light, isReconnect = false) {
+  // A reconnect only unblocks the light. The light already has the last command
+  // (jammed commands still arrive), so sending again here just caused reconnect loops.
+  if (isReconnect) return;
   if (auto.on) {
     const ph = currentPhase(); lastPhase = ph;
     const p = presets.find(x => x.id === (ph === "day" ? auto.dayPreset : auto.nightPreset));
@@ -956,7 +959,7 @@ renderAuto();
 render();
 renderSelections();
 if (!navigator.bluetooth) { $("unsupported").classList.remove("hidden"); log("navigator.bluetooth not available."); }
-else log("v2.0 ready. Close HappyLighting, then tap “Connect a light”.");
+else log("v2.1 ready. Close HappyLighting, then tap “Connect a light”.");
 </script>
 </body>
 </html>

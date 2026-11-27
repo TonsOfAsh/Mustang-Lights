@@ -85,7 +85,7 @@
 <body>
 <header>
   <h1>Mustang <span>Lights</span></h1>
-  <div class="pill" style="opacity:.7">v1.5</div>
+  <div class="pill" style="opacity:.7">v1.6</div>
   <div id="connPill" class="pill">0 connected</div>
 </header>
 
@@ -270,6 +270,13 @@ function hsv(h, s, v) {
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) =>
   setTimeout(() => rej(new Error(`${what} timed out after ${ms / 1000}s`)), ms))]);
+/* Android handles one Bluetooth operation at a time: run every operation, for every light, through one queue. */
+let gattChain = Promise.resolve();
+function gattExclusive(fn) {
+  const run = gattChain.then(fn, fn);
+  gattChain = run.catch(() => {}).then(() => sleep(20));
+  return run;
+}
 const scale = (rgb, k) => rgb.map(c => Math.round(c * k));
 function parseHex(str) {
   const s = str.replace(/0x/gi, "").replace(/[^0-9a-f]/gi, "");
@@ -322,10 +329,12 @@ class Light {
         try {
           this.status = `Connecting… (try ${attempt})`; render();
           log(`${this.label}: connecting (try ${attempt})`);
-          server = await withTimeout(this.device.gatt.connect(), 8000, "Connection");
-          await sleep(300); // Android needs a moment before service discovery
-          const svc = await withTimeout(server.getPrimaryService(SVC_WRITE), 8000, "Finding light service");
-          this.char = await svc.getCharacteristic(CHR_WRITE);
+          await gattExclusive(async () => {
+            server = await withTimeout(this.device.gatt.connect(), 8000, "Connection");
+            await sleep(300); // Android needs a moment before service discovery
+            const svc = await withTimeout(server.getPrimaryService(SVC_WRITE), 8000, "Finding light service");
+            this.char = await withTimeout(svc.getCharacteristic(CHR_WRITE), 5000, "Finding color channel");
+          });
           break;
         } catch (e) {
           log(`${this.label}: try ${attempt} failed: ${e.name || ""} ${e.message}`);
@@ -375,10 +384,12 @@ class Light {
   write(data) {
     const c = this.char;
     if (!c) return Promise.reject(new Error("not connected"));
-    const p = (this.writeMode === "fast" && c.writeValueWithoutResponse)
-      ? c.writeValueWithoutResponse(data)
-      : (c.writeValueWithResponse ? c.writeValueWithResponse(data) : c.writeValue(data));
-    return withTimeout(p, 2000, "Write");
+    return gattExclusive(() => {
+      const p = (this.writeMode === "fast" && c.writeValueWithoutResponse)
+        ? c.writeValueWithoutResponse(data)
+        : (c.writeValueWithResponse ? c.writeValueWithResponse(data) : c.writeValue(data));
+      return withTimeout(p, 2000, "Write");
+    });
   }
 
   send(bytes) { this.queue.push(bytes); this.pump(); }
@@ -407,7 +418,7 @@ class Light {
           try { await this.write(data); this.failCount = 0; if (!animating) log(`${this.label}: sent OK with ${this.writeMode}`); }
           catch (e2) {
             log(`${this.label}: retry failed too (${e2.name || ""} ${e2.message})`);
-            if (++this.failCount >= 2) {
+            if (++this.failCount >= 3) {
               log(`${this.label}: resetting its connection…`);
               this.failCount = 0;
               try { this.device.gatt.disconnect(); } catch {}  // auto-reconnect kicks in
@@ -945,7 +956,7 @@ renderAuto();
 render();
 renderSelections();
 if (!navigator.bluetooth) { $("unsupported").classList.remove("hidden"); log("navigator.bluetooth not available."); }
-else log("v1.5 ready. Close HappyLighting, then tap “Connect a light”.");
+else log("v1.6 ready. Close HappyLighting, then tap “Connect a light”.");
 </script>
 </body>
 </html>

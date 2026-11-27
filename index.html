@@ -85,6 +85,7 @@
 <body>
 <header>
   <h1>Mustang <span>Lights</span></h1>
+  <div class="pill" style="opacity:.7">v1.4</div>
   <div id="connPill" class="pill">0 connected</div>
 </header>
 
@@ -107,6 +108,7 @@
     <div class="row" style="margin-top:8px">
       <button class="small ghost" id="addAnyBtn">Add other device (underglow, etc.)</button>
     </div>
+    <div id="statusLine" class="muted" style="margin-top:10px;padding:8px 10px;background:#07090c;border-radius:10px;font:12px/1.35 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap"></div>
     <div class="note">Checked lights get every command. Uncheck one to control the other alone. Tap <b>Flash</b> to see which side is which.</div>
   </section>
 
@@ -212,6 +214,10 @@
         <button class="small" data-raw="CC2433">Off</button>
         <button class="small" data-raw="EF0177">Read status</button>
       </div>
+      <div class="toggle" style="margin-top:10px">
+        <div class="muted">Listen for status replies (experimental; may cause disconnects; reconnect after changing)</div>
+        <label class="switch"><input type="checkbox" id="listenToggle"><span></span></label>
+      </div>
       <div class="row" style="margin:8px 0"><span class="muted grow">Log</span><button class="small ghost" id="clearLogBtn">Clear</button></div>
       <div id="log"></div>
     </details>
@@ -261,6 +267,9 @@ function hsv(h, s, v) {
   else if (h < 300) [r, g, b] = [x, 0, c]; else [r, g, b] = [c, 0, x];
   return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
 }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) =>
+  setTimeout(() => rej(new Error(`${what} timed out after ${ms / 1000}s`)), ms))]);
 const scale = (rgb, k) => rgb.map(c => Math.round(c * k));
 function parseHex(str) {
   const s = str.replace(/0x/gi, "").replace(/[^0-9a-f]/gi, "");
@@ -275,11 +284,14 @@ const store = {
   set(k, v) { try { localStorage.setItem("ml_" + k, JSON.stringify(v)); } catch {} },
 };
 
+const recent = [];
 function log(msg) {
   const el = $("log");
   const t = new Date().toLocaleTimeString([], { hour12: false });
   el.textContent += `[${t}] ${msg}\n`;
   el.scrollTop = el.scrollHeight;
+  const sl = document.getElementById("statusLine");
+  if (sl) { recent.push(`[${t}] ${msg}`); if (recent.length > 4) recent.shift(); sl.textContent = recent.join("\n"); }
 }
 
 /* ---------- Light (one BLE controller) ---------- */
@@ -301,12 +313,28 @@ class Light {
   get included() { return included[this.key] !== false; }
 
   async connect() {
-    this.connecting = true; render();
+    this.connecting = true; this.status = "Connecting…"; render();
     try {
-      const server = await this.device.gatt.connect();
-      const svc = await server.getPrimaryService(SVC_WRITE);
-      this.char = await svc.getCharacteristic(CHR_WRITE);
-      try {
+      let server;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        try {
+          this.status = `Connecting… (try ${attempt})`; render();
+          log(`${this.label}: connecting (try ${attempt})`);
+          server = await withTimeout(this.device.gatt.connect(), 8000, "Connection");
+          await sleep(300); // Android needs a moment before service discovery
+          const svc = await withTimeout(server.getPrimaryService(SVC_WRITE), 8000, "Finding light service");
+          this.char = await svc.getCharacteristic(CHR_WRITE);
+          break;
+        } catch (e) {
+          log(`${this.label}: try ${attempt} failed: ${e.name || ""} ${e.message}`);
+          try { this.manualDisconnectQuiet = true; this.device.gatt.disconnect(); } catch {}
+          this.manualDisconnectQuiet = false;
+          if (attempt === 4) throw e;
+          await sleep(1000 * attempt);
+        }
+      }
+      this.status = "";
+      if (listenStatus) try {
         const ns = await server.getPrimaryService(SVC_NOTIFY);
         const nc = await ns.getCharacteristic(CHR_NOTIFY);
         await nc.startNotifications();
@@ -316,12 +344,16 @@ class Light {
       this.connected = true;
       this.lastRgb = null;
       log(`${this.label} connected`);
+    } catch (e) {
+      this.status = "Couldn't connect";
+      throw e;
     } finally {
       this.connecting = false; render();
     }
   }
 
   onDisconnect() {
+    if (this.connecting) return; // our own retry loop is handling it
     this.connected = false; this.char = null; this.busy = false;
     this.queue = []; this.frame = null;
     log(`${this.label} disconnected`);
@@ -365,6 +397,7 @@ class Light {
 
 /* ---------- State ---------- */
 let lights = [];
+let listenStatus = false; // status notifications made these controllers drop the connection
 const names = store.get("names", {});
 const included = store.get("included", {});
 let brightness = store.get("brightness", 100);
@@ -685,21 +718,24 @@ function onLightConnected(light) {
 
 /* ---------- Connecting ---------- */
 async function addLight(any) {
-  if (!navigator.bluetooth) { $("unsupported").classList.remove("hidden"); return; }
+  log(any ? "Opening device list (all devices)…" : "Opening device list…");
+  if (!navigator.bluetooth) { $("unsupported").classList.remove("hidden"); log("Bluetooth not available in this browser."); return; }
   let device;
   try {
     const opts = any
       ? { acceptAllDevices: true, optionalServices: [SVC_WRITE, SVC_NOTIFY] }
-      : { filters: [{ namePrefix: "DREAM" }, { services: [SVC_WRITE] }], optionalServices: [SVC_WRITE, SVC_NOTIFY] };
+      : { filters: [{ namePrefix: "DREAM" }, { namePrefix: "Dream" }, { namePrefix: "dream" }, { services: [SVC_WRITE] }], optionalServices: [SVC_WRITE, SVC_NOTIFY] };
     device = await navigator.bluetooth.requestDevice(opts);
   } catch (e) {
-    if (e.name === "NotFoundError") { log("No device chosen."); return; }
+    if (e.name === "NotFoundError") { log(`Device list closed without a light (${e.message})`); return; }
     if (e.name === "SecurityError") {
       alertBanner("Bluetooth is blocked on this page. Open the page directly in Chrome (its own tab, https address).");
     } else alertBanner("Couldn't start Bluetooth: " + e.message);
     log(`requestDevice: ${e.name} ${e.message}`);
+    $("testDetails").open = true;
     return;
   }
+  log(`Picked ${device.name || device.id}`);
   let light = lights.find(l => l.device.id === device.id);
   if (!light) { light = new Light(device); lights.push(light); }
   try {
@@ -707,8 +743,9 @@ async function addLight(any) {
     await light.connect();
     onLightConnected(light);
   } catch (e) {
-    log(`${light.label}: connect failed (${e.message})`);
-    alertBanner(`Couldn't connect to ${light.label}. Is HappyLighting fully closed?`);
+    log(`${light.label}: connect failed (${e.name || ""} ${e.message})`);
+    alertBanner(`Couldn't connect to ${light.label}. Make sure HappyLighting and nRF Connect are fully closed, then tap Reconnect. Details are in the log below.`);
+    $("testDetails").open = true;
   }
   render();
 }
@@ -748,7 +785,7 @@ function render() {
     if (l.connected) { act.textContent = "Flash"; act.onclick = () => flashLight(l); }
     else {
       act.textContent = l.connecting ? "…" : "Reconnect"; act.disabled = l.connecting;
-      act.onclick = async () => { try { l.manualDisconnect = false; await l.connect(); onLightConnected(l); } catch (e) { log(`${l.label}: ${e.message}`); alertBanner(`Couldn't reconnect ${l.label}. Try "Connect a light" again.`); } };
+      act.onclick = async () => { try { l.manualDisconnect = false; await l.connect(); onLightConnected(l); } catch (e) { log(`${l.label}: ${e.message}`); alertBanner(`Couldn't reconnect ${l.label}. Try "Connect a light" again.`); $("testDetails").open = true; } };
     }
     const rm = document.createElement("button");
     rm.className = "small ghost"; rm.textContent = "✕"; rm.title = "Disconnect & remove";
@@ -758,7 +795,12 @@ function render() {
       try { l.device.gatt.disconnect(); } catch {}
       render();
     };
-    row.append(chk, dot, name, act, rm);
+    const mid = document.createElement("div");
+    mid.style.cssText = "flex:1;min-width:0;display:flex;flex-direction:column;gap:2px";
+    name.style.width = "100%";
+    mid.append(name);
+    if (l.status) { const st = document.createElement("div"); st.className = "muted"; st.style.fontSize = "12px"; st.textContent = l.status; mid.append(st); }
+    row.append(chk, dot, mid, act, rm);
     list.insertBefore(row, $("noLights"));
   });
   const n = lights.filter(l => l.connected).length;
@@ -860,10 +902,13 @@ function buildUi() {
     stopPattern(); sendAll(b);
   };
   document.querySelectorAll("[data-raw]").forEach(btn => btn.onclick = () => { stopPattern(); sendAll(parseHex(btn.dataset.raw)); });
+  $("listenToggle").onchange = e => { listenStatus = e.target.checked; log(`Status replies ${listenStatus ? "on" : "off"}`); };
   $("clearLogBtn").onclick = () => { $("log").textContent = ""; };
 }
 
 /* ---------- Boot ---------- */
+window.addEventListener("error", e => log(`Page error: ${e.message}`));
+window.addEventListener("unhandledrejection", e => log(`Error: ${(e.reason && (e.reason.name + " " + e.reason.message)) || e.reason}`));
 buildUi();
 setBrightness(brightness);
 renderPresets();
@@ -871,7 +916,7 @@ renderAuto();
 render();
 renderSelections();
 if (!navigator.bluetooth) { $("unsupported").classList.remove("hidden"); log("navigator.bluetooth not available."); }
-else log("Ready. Close HappyLighting, then tap “Connect a light”.");
+else log("v1.4 ready. Close HappyLighting, then tap “Connect a light”.");
 </script>
 </body>
 </html>
